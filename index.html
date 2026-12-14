@@ -91,6 +91,11 @@ textarea.ocr{width:100%;box-sizing:border-box;min-height:180px;resize:vertical;b
 .split-stage{position:relative;justify-self:center;max-width:100%;background:var(--paper);box-shadow:var(--shadow)}
 .split-stage canvas{display:block;max-width:100%;height:auto}
 .split-stage .gut{position:absolute;top:0;bottom:0;width:0;border-left:2px dashed var(--cut)}
+.redact-stage{position:relative;justify-self:center;max-width:100%;background:var(--paper);box-shadow:var(--shadow);cursor:crosshair;touch-action:none;user-select:none;-webkit-user-select:none}
+.redact-stage canvas{display:block;max-width:100%;height:auto}
+.redact-box{position:absolute;background:#000;cursor:pointer}
+.redact-box[data-k]:hover{outline:2px solid var(--sel);outline-offset:1px}
+.redact-box.drawing{opacity:.75;pointer-events:none}
 .field{display:grid;gap:6px}
 .field label{font-size:13px;color:var(--muted)}
 .field input[type=range]{width:100%;accent-color:var(--cut)}
@@ -125,6 +130,7 @@ textarea.ocr{width:100%;box-sizing:border-box;min-height:180px;resize:vertical;b
     <div class="group">
       <button class="btn" id="btnSplit" title="Cut two-page spreads down the gutter"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="M12 3v18" stroke-dasharray="2 2"/></svg>Split spreads</button>
       <button class="btn" id="btnOcr" title="Recognize text on pages"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M8 10h8M8 14h5"/></svg>OCR</button>
+      <button class="btn" id="btnRedact" title="Black out text or images"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="1"/><rect x="6" y="10" width="9" height="4" fill="currentColor"/></svg>Redact</button>
     </div>
     <div class="group">
       <div class="menu">
@@ -208,6 +214,18 @@ textarea.ocr{width:100%;box-sizing:border-box;min-height:180px;resize:vertical;b
   </div>
 </div>
 
+<div class="modal" id="redactModal" hidden>
+  <div class="dialog" role="dialog" aria-labelledby="redH" style="width:min(760px,100%)">
+    <h3 id="redH">Redact <span id="redPage"></span></h3>
+    <p class="hint">Drag across text or pictures to cover them with a black box. Click a box to remove it. In the saved PDF, redacted pages are flattened to an image so nothing under the boxes can be copied or searched. Changing boxes clears that page's recognized text; run OCR again afterwards.</p>
+    <div class="redact-stage" id="redStage"><canvas id="redCanvas"></canvas></div>
+    <div class="row" style="justify-content:space-between">
+      <div class="row"><button class="btn" id="redPrev">Earlier page</button><button class="btn" id="redNext">Later page</button><button class="btn" id="redClear">Remove all boxes</button></div>
+      <div class="row"><button class="btn" id="redCancel">Cancel</button><button class="btn primary" id="redGo">Done</button></div>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="ocrModal" hidden>
   <div class="dialog" role="dialog" aria-labelledby="ocrH">
     <h3 id="ocrH">Recognize text</h3>
@@ -273,7 +291,7 @@ function viewSize(pg, it){ const g = geom(pg, it, 1); return { w: g.w, h: g.h };
 /* ---------- rendering ---------- */
 const thumbCache = new Map();
 let renderChain = Promise.resolve();
-const keyOf = it => `${it.src}|${it.p}|${it.rot}|${it.box ? it.box.map(n => n.toFixed(2)).join(',') : ''}`;
+const keyOf = it => `${it.src}|${it.p}|${it.rot}|${it.box ? it.box.map(n => n.toFixed(2)).join(',') : ''}|${it.redact ? it.redact.map(r => r.map(n => n.toFixed(4)).join(',')).join(';') : ''}`;
 
 async function renderToCanvas(it, targetW, maxH){
   const pg = await jsPage(it);
@@ -286,6 +304,10 @@ async function renderToCanvas(it, targetW, maxH){
   const ctx = cv.getContext('2d');
   ctx.fillStyle = '#fff'; ctx.fillRect(0,0,cv.width,cv.height);
   await pg.render({ canvasContext: ctx, viewport: g.vp, transform: [1,0,0,1,-g.x0,-g.y0] }).promise;
+  if (it.redact && it.redact.length){
+    ctx.fillStyle = '#000';
+    for (const [a,b,c,d] of it.redact){ const x = Math.floor(a*cv.width), y = Math.floor(b*cv.height); ctx.fillRect(x, y, Math.ceil(c*cv.width) - x, Math.ceil(d*cv.height) - y); }
+  }
   return { cv, g, scale };
 }
 function thumb(it){
@@ -351,7 +373,7 @@ function updateChrome(){
   const n = sel.size;
   $('selInfo').textContent = n ? `${n} selected` : '';
   ['btnRotL','btnRotR','btnDelete','addDup','saveSel'].forEach(id => $(id).disabled = !n);
-  ['btnSplit','btnOcr','btnSave'].forEach(id => $(id).disabled = !items.length);
+  ['btnSplit','btnOcr','btnRedact','btnSave'].forEach(id => $(id).disabled = !items.length);
   $('saveTxt').disabled = !items.some(i => i.ocr);
   $('saveHalves').disabled = !items.some(i => /[LR]$/.test(i.label));
   $('btnUndo').disabled = !history.length;
@@ -439,7 +461,7 @@ async function renderRail(){
   $('meta').innerHTML = `<dt>Source</dt><dd>${esc(sources.get(it.src).name)}, page ${it.p + 1}</dd>
     <dt>Part</dt><dd>${half}</dd>
     <dt>Size</dt><dd>${(vs.w/72).toFixed(2)} × ${(vs.h/72).toFixed(2)} in · ${Math.round(vs.w/72*25.4)} × ${Math.round(vs.h/72*25.4)} mm</dd>
-    <dt>Rotation</dt><dd>${totalRot(pg, it)}°</dd>`;
+    <dt>Rotation</dt><dd>${totalRot(pg, it)}°</dd>${it.redact && it.redact.length ? `<dt>Redacted</dt><dd>${it.redact.length} box${it.redact.length>1?'es':''}</dd>` : ''}`;
   const { cv } = await renderToCanvas(it, 600, 700); if (tok !== railToken) return;
   const c = document.createElement('canvas'); paint(c, cv); c.style.maxHeight = '360px'; c.style.width = 'auto';
   $('preview').replaceChildren(c);
@@ -466,7 +488,8 @@ function toast(msg, ms = 2600){ const t = $('toast'); t.textContent = msg; t.hid
 $('selAll').onclick = () => { sel = new Set(items.map(i => i.id)); updateChrome(); renderRail(); };
 $('selNone').onclick = () => { sel.clear(); updateChrome(); renderRail(); };
 $('btnUndo').onclick = undo;
-function rotate(d){ if (!sel.size) return; snapshot(); items = items.map(i => sel.has(i.id) ? { ...i, rot: (i.rot + d + 360) % 360, ocr: null } : i); render(); }
+const rotRects = (rs, d) => rs && rs.map(([x0,y0,x1,y1]) => d > 0 ? [1-y1, x0, 1-y0, x1] : [y0, 1-x1, y1, 1-x0]);
+function rotate(d){ if (!sel.size) return; snapshot(); items = items.map(i => sel.has(i.id) ? { ...i, rot: (i.rot + d + 360) % 360, redact: rotRects(i.redact, d), ocr: null } : i); render(); }
 $('btnRotL').onclick = () => rotate(-90); $('btnRotR').onclick = () => rotate(90);
 function del(){
   if (!sel.size) return; const n = sel.size; snapshot();
@@ -479,10 +502,11 @@ function del(){
 $('btnDelete').onclick = del;
 document.addEventListener('keydown', e => {
   if (e.target.matches('input,textarea')) return;
+  if (!$('redactModal').hidden && e.key !== 'Escape') return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z'){ e.preventDefault(); undo(); }
   else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a'){ e.preventDefault(); $('selAll').click(); }
   else if (e.key === 'Delete' || e.key === 'Backspace'){ if (sel.size){ e.preventDefault(); del(); } }
-  else if (e.key === 'Escape'){ closeMenus(); $('splitModal').hidden = true; $('ocrModal').hidden = true; }
+  else if (e.key === 'Escape'){ closeMenus(); $('splitModal').hidden = true; $('ocrModal').hidden = true; $('redactModal').hidden = true; }
 });
 
 function wireMenu(btn, list){
@@ -611,13 +635,84 @@ $('splitGo').onclick = async () => {
       const a = g.vp.convertToPdfPoint(vx0, g.y0), c = g.vp.convertToPdfPoint(vx1, g.y0 + g.h);
       return [Math.min(a[0],c[0]), Math.min(a[1],c[1]), Math.max(a[0],c[0]), Math.max(a[1],c[1])];
     };
-    const L = { ...it, id: nid(), box: toBox(g.x0, sx), label: it.label + 'L', ocr: null };
-    const R = { ...it, id: nid(), box: toBox(sx, g.x0 + g.w), label: it.label + 'R', ocr: null };
+    const cut = (a, b) => { const rs = (it.redact || []).map(([x0,y0,x1,y1]) => [Math.max(x0,a), y0, Math.min(x1,b), y1]).filter(r => r[2] > r[0]).map(([x0,y0,x1,y1]) => [(x0-a)/(b-a), y0, (x1-a)/(b-a), y1]); return rs.length ? rs : null; };
+    const L = { ...it, id: nid(), box: toBox(g.x0, sx), redact: cut(0, f), label: it.label + 'L', ocr: null };
+    const R = { ...it, id: nid(), box: toBox(sx, g.x0 + g.w), redact: cut(f, 1), label: it.label + 'R', ocr: null };
     const pair = rtl ? [R, L] : [L, R];
     out.push(...pair); if (sel.has(it.id)) newSel.push(...pair.map(p => p.id));
   }
   items = out; sel = new Set(newSel); $('splitModal').hidden = true; render();
   toast(`Split ${targets.size} spread${targets.size>1?'s':''} into ${targets.size*2} pages`);
+};
+
+/* ---------- redaction ---------- */
+// redact: [[x0,y0,x1,y1], ...] as fractions of the page as displayed (after rotation and split)
+let redDraft = new Map(), redIdx = 0, redTok = 0, redDrag = null;
+function openRedact(){
+  if (!items.length) return;
+  const it = items.find(i => i.id === focusId && sel.has(i.id)) || items.find(i => sel.has(i.id)) || items[0];
+  redDraft = new Map(); redIdx = items.indexOf(it);
+  $('redactModal').hidden = false; showRedPage();
+}
+async function showRedPage(){
+  const it = items[redIdx]; const tok = ++redTok;
+  if (!redDraft.has(it.id)) redDraft.set(it.id, (it.redact || []).map(r => r.slice()));
+  $('redPage').textContent = `page ${redIdx + 1} of ${items.length}`;
+  $('redPrev').disabled = redIdx === 0; $('redNext').disabled = redIdx === items.length - 1;
+  drawRedBoxes();
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const { cv } = await renderToCanvas({ ...it, redact: null }, 680 * dpr, 520 * dpr);
+  if (tok !== redTok) return;
+  paint($('redCanvas'), cv, Math.round(cv.width / dpr));
+}
+function boxEl([a,b,c,d], k){
+  const n = document.createElement('div'); n.className = 'redact-box';
+  if (k != null){ n.dataset.k = k; n.title = 'Remove this box'; }
+  Object.assign(n.style, { left: a*100 + '%', top: b*100 + '%', width: (c-a)*100 + '%', height: (d-b)*100 + '%' });
+  return n;
+}
+function drawRedBoxes(){
+  const st = $('redStage'); st.querySelectorAll('.redact-box').forEach(n => n.remove());
+  const rs = redDraft.get(items[redIdx].id);
+  rs.forEach((r, k) => st.append(boxEl(r, k)));
+  $('redClear').disabled = !rs.length;
+}
+const fracAt = e => { const r = $('redCanvas').getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))]; };
+const rectOf = (p, q) => [Math.min(p[0],q[0]), Math.min(p[1],q[1]), Math.max(p[0],q[0]), Math.max(p[1],q[1])];
+$('redStage').addEventListener('pointerdown', e => {
+  const hit = e.target.closest('.redact-box[data-k]');
+  if (hit){ redDraft.get(items[redIdx].id).splice(+hit.dataset.k, 1); drawRedBoxes(); return; }
+  e.preventDefault(); $('redStage').setPointerCapture(e.pointerId);
+  const p = fracAt(e); redDrag = { p, q: p, el: boxEl([p[0],p[1],p[0],p[1]]) };
+  redDrag.el.classList.add('drawing'); $('redStage').append(redDrag.el);
+});
+$('redStage').addEventListener('pointermove', e => {
+  if (!redDrag) return; redDrag.q = fracAt(e);
+  const [a,b,c,d] = rectOf(redDrag.p, redDrag.q);
+  Object.assign(redDrag.el.style, { left: a*100 + '%', top: b*100 + '%', width: (c-a)*100 + '%', height: (d-b)*100 + '%' });
+});
+const endRedDrag = () => {
+  if (!redDrag) return;
+  const r = rectOf(redDrag.p, redDrag.q); redDrag.el.remove(); redDrag = null;
+  if (r[2] - r[0] > .004 && r[3] - r[1] > .004) redDraft.get(items[redIdx].id).push(r);
+  drawRedBoxes();
+};
+$('redStage').addEventListener('pointerup', endRedDrag);
+$('redStage').addEventListener('pointercancel', endRedDrag);
+$('redPrev').onclick = () => { if (redIdx > 0){ redIdx--; showRedPage(); } };
+$('redNext').onclick = () => { if (redIdx < items.length - 1){ redIdx++; showRedPage(); } };
+$('redClear').onclick = () => { redDraft.set(items[redIdx].id, []); drawRedBoxes(); };
+$('redCancel').onclick = () => { $('redactModal').hidden = true; redDraft = new Map(); };
+$('btnRedact').onclick = openRedact;
+$('redGo').onclick = () => {
+  const same = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
+  const changed = new Set(items.filter(i => redDraft.has(i.id) && !same(i.redact, redDraft.get(i.id))).map(i => i.id));
+  $('redactModal').hidden = true;
+  if (!changed.size) return;
+  snapshot();
+  items = items.map(i => changed.has(i.id) ? { ...i, redact: redDraft.get(i.id).length ? redDraft.get(i.id) : null, ocr: null } : i);
+  redDraft = new Map(); render();
+  toast(`Updated redactions on ${changed.size} page${changed.size>1?'s':''}`);
 };
 
 /* ---------- OCR ---------- */
@@ -689,8 +784,18 @@ async function buildPdf(list, withText){
   for (const it of list){
     const src = await libDoc(it.src); const pg = await jsPage(it);
     const r = totalRot(pg, it);
-    let page, dx = 0, dy = 0;
-    if (!it.box){
+    let page, dx = 0, dy = 0, map = null;
+    if (it.redact && it.redact.length){
+      // flatten: burn the boxes into an image so nothing underneath survives
+      const vs = viewSize(pg, it);
+      const { cv } = await renderToCanvas(it, Math.min(2400, vs.w * 200 / 72), 3200);
+      const blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
+      const img = await out.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+      page = out.addPage([vs.w, vs.h]);
+      page.drawImage(img, { x: 0, y: 0, width: vs.w, height: vs.h });
+      const g = geom(pg, it, 1);
+      map = p => { const v = g.vp.convertToViewportPoint(p[0], p[1]); return [v[0] - g.x0, vs.h - (v[1] - g.y0)]; };
+    } else if (!it.box){
       [page] = await out.copyPages(src, [it.p]); out.addPage(page);
       page.setRotation(degrees(r));
     } else {
@@ -706,8 +811,9 @@ async function buildPdf(list, withText){
       for (const w of it.ocr.words){
         const txt = [...w.t].filter(ch => charset.has(ch.codePointAt(0))).join('');
         if (!txt) continue;
-        const ax = w.a[0] + dx, ay = w.a[1] + dy, bx = w.b[0] + dx, by = w.b[1] + dy;
-        const len = Math.hypot(bx - ax, by - ay), hgt = Math.hypot(w.c[0] - w.a[0], w.c[1] - w.a[1]);
+        const M = map || (p => [p[0] + dx, p[1] + dy]);
+        const [ax, ay] = M(w.a), [bx, by] = M(w.b), [cx, cy] = M(w.c);
+        const len = Math.hypot(bx - ax, by - ay), hgt = Math.hypot(cx - ax, cy - ay);
         const unit = font.widthOfTextAtSize(txt, 1); if (!unit || !len) continue;
         const size = Math.max(1, Math.min(len / unit, hgt * 1.6));
         try { page.drawText(txt, { x: ax, y: ay, size, font, rotate: degrees(Math.atan2(by - ay, bx - ax) * 180 / Math.PI) }); } catch {}
@@ -790,6 +896,5 @@ async function makeSample(){
 })();
 })();
 </script>
-
 </body>
 </html>

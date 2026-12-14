@@ -1,6 +1,6 @@
 # Quire
 
-A PDF workbench that runs entirely in the browser: delete, add, reorder and rotate pages, split scanned book spreads down the gutter, OCR text with Tesseract, and save a searchable PDF.
+A PDF workbench that runs entirely in the browser: delete, add, reorder and rotate pages, split scanned book spreads down the gutter, black out (redact) text or images, OCR text with Tesseract, and save a searchable PDF.
 
 ## LLM Generated
 
